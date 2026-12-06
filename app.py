@@ -21,7 +21,7 @@ import time
 from http.cookies import SimpleCookie
 from datetime import datetime, timezone, timedelta
 from uuid import UUID
-from urllib.parse import urlsplit, unquote, urlencode
+from urllib.parse import urlsplit, unquote
 
 from styles import get_stylesheet
 from templates import (
@@ -36,7 +36,7 @@ DIRECTORY = os.path.dirname(os.path.abspath(__file__))
 
 def _read_config(name, default=""):
     val = os.environ.get(name, "")
-    if not val and os.environ.get("VERCEL") != "1":
+    if not val:
         env_path = os.path.join(DIRECTORY, ".env")
         if os.path.exists(env_path):
             with open(env_path, encoding="utf-8") as env_file:
@@ -49,7 +49,6 @@ def _read_config(name, default=""):
 SUPABASE_URL = _read_config("SUPABASE_URL", "https://iebrbiqssxhqeowjqnkp.supabase.co").rstrip("/")
 SUPABASE_KEY = _read_config("SUPABASE_PUBLISHABLE_KEY", "sb_publishable_Lnc8v_dTb1A1P8tHXsXI0g_2NKSaCsy")
 GEMINI_MODEL = _read_config("GEMINI_MODEL", "gemini-flash-lite-latest")
-HOSTED = os.environ.get("VERCEL") == "1"
 SESSIONS = {}
 LOGIN_ATTEMPTS = {}
 MEDIA_LOCK = threading.RLock()
@@ -67,8 +66,6 @@ def get_local_media():
     return DEFAULT_MEDIA
 
 def save_local_media(items):
-    if HOSTED:
-        return  # Deployments are read-only; hosted writes persist in Supabase.
     with open(LOCAL_STORE, "w", encoding="utf-8") as f:
         json.dump(items, f, indent=2)
 
@@ -214,9 +211,6 @@ class FocusPulseHandler(http.server.SimpleHTTPRequestHandler):
             sid = cookie["focuspulse_session"].value
         except (KeyError, ValueError):
             return None
-        if HOSTED:
-            user = self._auth_request("user", token=sid)
-            return {"token": sid, "user": user} if user and user.get("id") else None
         session = SESSIONS.get(sid)
         if not session or session["expires"] <= time.time():
             SESSIONS.pop(sid, None)
@@ -245,7 +239,7 @@ class FocusPulseHandler(http.server.SimpleHTTPRequestHandler):
     def _same_origin(self):
         origin = self.headers.get("Origin")
         fetch_site = self.headers.get("Sec-Fetch-Site")
-        host = self.headers.get("X-Forwarded-Host", self.headers.get("Host")) if HOSTED else self.headers.get("Host")
+        host = self.headers.get("Host")
         return fetch_site not in ("cross-site", "same-site") and (not origin or urlsplit(origin).netloc == host)
 
     def _body(self):
@@ -288,10 +282,6 @@ class FocusPulseHandler(http.server.SimpleHTTPRequestHandler):
                     self._send_json({"daily": rows})
             return
         if path == "/api/media":
-            if HOSTED:
-                res, code = supabase_request("media?select=*&order=id.desc")
-                self._send_json(res if code == 200 and isinstance(res, list) else get_local_media())
-                return
             with student_database() as db:
                 db.execute("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
                 local_library = db.execute("SELECT value FROM app_settings WHERE key = 'media_source'").fetchone()
@@ -398,11 +388,8 @@ class FocusPulseHandler(http.server.SimpleHTTPRequestHandler):
             cookie = SimpleCookie(self.headers.get("Cookie", ""))
             if "focuspulse_session" in cookie:
                 token = cookie["focuspulse_session"].value
-                if HOSTED:
-                    self._auth_request("logout?scope=local", data={}, token=token)
-                else:
-                    SESSIONS.pop(token, None)
-            secure = "; Secure" if HOSTED else ""
+                SESSIONS.pop(token, None)
+            secure = "; Secure" if os.environ.get("FOCUSPULSE_SECURE_COOKIE") == "1" else ""
             self._send_json({"success": True}, cookie="focuspulse_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0" + secure)
             return
         if self.path not in ("/api/login", "/api/signup", "/api/media"):
@@ -437,51 +424,29 @@ class FocusPulseHandler(http.server.SimpleHTTPRequestHandler):
                         or "@" not in body["email"] or len(body["email"]) > 254):
                     self._send_json({"error": "Enter your name, a valid email and a password of at least 8 characters."}, 400)
                     return
-                if HOSTED:
-                    settings = self._auth_request("settings")
-                    if self._send_auth_error(settings):
+                email = body["email"].strip().casefold()
+                salt = secrets.token_hex(16)
+                student_id = secrets.token_urlsafe(24)
+                with student_database() as db:
+                    try:
+                        db.execute("INSERT INTO students (id, email, name, salt, password_hash) VALUES (?, ?, ?, ?, ?)",
+                            (student_id, email, name.strip(), salt, student_password(body["password"], salt)))
+                    except sqlite3.IntegrityError:
+                        self._send_json({"error": "This email already has an account. Please log in."}, 409)
                         return
-                    if not settings or settings.get("mailer_autoconfirm") is not True:
-                        self._send_json({"error": "Account creation needs one site setting: turn off Confirm email in Supabase Authentication > Sign In / Providers > Email. No confirmation email has been sent."}, 503)
-                        return
-                    host = self.headers.get("X-Forwarded-Host", self.headers.get("Host", ""))
-                    redirect = "https://" + host + "/"
-                    result = self._auth_request("signup?" + urlencode({"redirect_to": redirect}),
-                        {"email": body["email"].strip().casefold(), "password": body["password"], "data": {"name": name.strip()}})
-                    if self._send_auth_error(result):
-                        return
-                    if not result or not (result.get("id") or result.get("user", {}).get("id")):
-                        self._send_json({"error": "Unable to register with Supabase. Check your details, or log in if you already registered. Please wait before retrying if email is rate limited."}, 400)
-                        return
-                    if not result.get("access_token"):
-                        result = self._auth_request("token?grant_type=password", {"email": body["email"].strip().casefold(), "password": body["password"]})
-                else:
-                    email = body["email"].strip().casefold()
-                    salt = secrets.token_hex(16)
-                    student_id = secrets.token_urlsafe(24)
-                    with student_database() as db:
-                        try:
-                            db.execute("INSERT INTO students (id, email, name, salt, password_hash) VALUES (?, ?, ?, ?, ?)",
-                                (student_id, email, name.strip(), salt, student_password(body["password"], salt)))
-                        except sqlite3.IntegrityError:
-                            self._send_json({"error": "This email already has an account. Please log in."}, 409)
-                            return
-                    result = {"access_token": "local-student", "student_id": student_id, "expires_in": 3600}
+                result = {"access_token": "local-student", "student_id": student_id, "expires_in": 3600}
             else:
                 email = body["email"].strip().casefold()
                 if len(body["password"]) > 1024:
                     self._send_json({"error": "Invalid login details"}, 400)
                     return
-                if HOSTED:
-                    result = self._auth_request("token?grant_type=password", {"email": email, "password": body["password"]})
+                with student_database() as db:
+                    row = db.execute("SELECT id, salt, password_hash FROM students WHERE email = ?", (email,)).fetchone()
+                if row:
+                    valid = hmac.compare_digest(student_password(body["password"], row[1]), row[2])
+                    result = {"access_token": "local-student", "student_id": row[0], "expires_in": 3600} if valid else None
                 else:
-                    with student_database() as db:
-                        row = db.execute("SELECT id, salt, password_hash FROM students WHERE email = ?", (email,)).fetchone()
-                    if row:
-                        valid = hmac.compare_digest(student_password(body["password"], row[1]), row[2])
-                        result = {"access_token": "local-student", "student_id": row[0], "expires_in": 3600} if valid else None
-                    else:
-                        result = self._auth_request("token?grant_type=password", {"email": email, "password": body["password"]})
+                    result = self._auth_request("token?grant_type=password", {"email": email, "password": body["password"]})
             if self._send_auth_error(result):
                 return
             if not result or not result.get("access_token"):
@@ -490,11 +455,10 @@ class FocusPulseHandler(http.server.SimpleHTTPRequestHandler):
             LOGIN_ATTEMPTS.pop(address, None)
             for expired in [key for key, value in SESSIONS.items() if value["expires"] <= time.time()]:
                 SESSIONS.pop(expired, None)
-            sid = result["access_token"] if HOSTED else secrets.token_urlsafe(32)
+            sid = secrets.token_urlsafe(32)
             lifetime = min(int(result.get("expires_in", 3600)), 3600)
-            if not HOSTED:
-                SESSIONS[sid] = {"token": result["access_token"], "student_id": result.get("student_id"), "expires": time.time() + lifetime}
-            secure = "; Secure" if HOSTED or os.environ.get("FOCUSPULSE_SECURE_COOKIE") == "1" else ""
+            SESSIONS[sid] = {"token": result["access_token"], "student_id": result.get("student_id"), "expires": time.time() + lifetime}
+            secure = "; Secure" if os.environ.get("FOCUSPULSE_SECURE_COOKIE") == "1" else ""
             self._send_json({"success": True}, cookie=f"focuspulse_session={sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age={lifetime}" + secure)
             return
         if (not all(isinstance(body.get(k), str) and 0 < len(body[k]) <= 2048 for k in ("title", "url", "type"))

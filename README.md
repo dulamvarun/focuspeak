@@ -25,7 +25,6 @@ Everything is minimal and easy to understand:
 ├── templates.py      # Python HTML page builders (Main, Admin, AI Coach, Analytics)
 ├── styles.py         # Python-served glassmorphism & dark/light theme stylesheet
 ├── client.py         # Python browser client (PyScript/Pyodide) + Markdown renderer
-├── api/index.py      # Vercel Python serverless entrypoint
 ├── media_store.json  # Fallback local media library
 ├── schema.sql        # Supabase database schema & RLS setup
 └── README.md         # Quick start guide
@@ -41,19 +40,8 @@ Everything is minimal and easy to understand:
 - **Zero Dependencies** — Runs out of the box with standard Python.
 
 
-## Local and Vercel authentication
+## Local authentication & configuration
 
-Local development keeps the existing private `students.sqlite3` database and salted scrypt password hashes. On Vercel, signup and login use Supabase Auth; local accounts do not automatically transfer. Users must register on the hosted site or be created through Supabase Authentication. Hosted sessions use Secure, HttpOnly, SameSite cookies and are verified with Supabase on every request, so they survive Vercel instance changes. Sessions expire within one hour.
+Local development keeps a private `students.sqlite3` database with salted scrypt password hashes, and optionally connects to Supabase for media and admin authentication. Sessions use `HttpOnly`, `SameSite=Strict` cookies and expire within one hour.
 
-## Deploy on Vercel
-
-The included `vercel.json` and `api/index.py` run the existing Python backend and route requests through its access checks. The Python-rendered pages (`templates.py`), Python stylesheet (`styles.py`), Python browser client (`client.py` via PyScript), two-item fallback media library, and MP3 are included in the deployment. Private SQLite accounts are excluded. Vercel uses Supabase for persistent account/media writes and never attempts to write into the deployment filesystem.
-
-1. In the connected Vercel project, use the **Other** framework preset, repository root, no build command and the default output directory. Push/redeploy the repository.
-2. Run `schema.sql` in the Supabase SQL editor. This creates the missing media table, installs public-read/admin-write policies, and seeds only the requested YouTube video and MP3. It is safe to run repeatedly.
-3. Under Supabase **Authentication → URL Configuration**, set **Site URL** to your live Vercel URL and add that URL to **Redirect URLs**. Under **Authentication → Sign In / Providers → Email**, turn **Confirm email OFF** and save. FocusPulse uses immediate email/password registration and sign-in; it checks this setting before signup so it never requests a confirmation email. A public API key cannot change this dashboard setting.
-4. Create `admin@ff.com` through Supabase **Authentication → Users**, using the password you chose and enabling **Auto Confirm**. Create this owner-controlled account before opening public signup. Use trusted Supabase admin tooling or SQL to assign `app_metadata.role = admin`. For an existing account you can run: `update auth.users set raw_app_meta_data = coalesce(raw_app_meta_data, '{}'::jsonb) || '{"role":"admin"}'::jsonb where email = 'admin@ff.com';`. The local admin account/password is not deployed or embedded in frontend code.
-
-The supplied public project settings are used by default. Optional Vercel environment overrides are `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY`. Never put service-role keys or admin passwords in frontend code. The public key cannot create database tables or assign admin roles.
-
-The fallback video/audio work even before the media table is initialized; admin media writes require the schema and an authenticated Supabase admin. Back up local account data separately if needed; do not commit it to Git.
+Set `GEMINI_API_KEY` (and optionally `GEMINI_MODEL`, `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`) in a local `.env` file or environment variables. Run `schema.sql` in your Supabase SQL editor if you want to initialize the Supabase media and analytics tables. Never put service-role keys or admin passwords in frontend code. Back up local account data separately if needed; do not commit `.env` or `students.sqlite3` to Git.

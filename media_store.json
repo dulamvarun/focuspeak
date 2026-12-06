@@ -1,0 +1,18 @@
+[
+  {
+    "id": 1,
+    "title": "Study With Me",
+    "type": "video",
+    "url": "https://www.youtube.com/embed/74cOUSKXMz0",
+    "category": "Study Video",
+    "local_managed": true
+  },
+  {
+    "id": 2,
+    "title": "ADHD Focus Lofi \u2014 Thunder Soft Concentration Drift",
+    "type": "audio",
+    "url": "/media/adhd-focus-lofi.mp3",
+    "category": "Lo-Fi Beats",
+    "local_managed": true
+  }
+]

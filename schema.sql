@@ -1,4 +1,4 @@
--- FocusPulse Supabase Database Setup
+-- Focuspeak Supabase Database Setup
 -- Copy and run this script in your Supabase SQL Editor: https://supabase.com/dashboard/project/iebrbiqssxhqeowjqnkp/sql
 
 CREATE TABLE IF NOT EXISTS public.media (
@@ -29,8 +29,8 @@ GRANT INSERT, DELETE ON public.media TO authenticated;
 GRANT USAGE, SELECT ON SEQUENCE public.media_id_seq TO authenticated;
 
 INSERT INTO public.media (title, type, url, category)
-SELECT 'Study With Me', 'video', 'https://www.youtube.com/embed/74cOUSKXMz0', 'Study Video'
-WHERE NOT EXISTS (SELECT 1 FROM public.media WHERE url = 'https://www.youtube.com/embed/74cOUSKXMz0');
+SELECT 'Study With Me', 'video', 'https://www.youtube.com/embed/74cOUSKXMz0?start=67', 'Study Video'
+WHERE NOT EXISTS (SELECT 1 FROM public.media WHERE url LIKE 'https://www.youtube.com/embed/74cOUSKXMz0%');
 INSERT INTO public.media (title, type, url, category)
 SELECT 'ADHD Focus Lofi — Thunder Soft Concentration Drift', 'audio', '/media/adhd-focus-lofi.mp3', 'Lo-Fi Beats'
 WHERE NOT EXISTS (SELECT 1 FROM public.media WHERE url = '/media/adhd-focus-lofi.mp3');
@@ -69,4 +69,27 @@ LANGUAGE SQL STABLE SECURITY INVOKER SET search_path = public AS $$
 $$;
 REVOKE ALL ON FUNCTION public.my_analytics() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.my_analytics() TO authenticated;
+NOTIFY pgrst, 'reload schema';
+
+-- Synced User Tasks (run once to enable cross-device task sync in Supabase).
+CREATE TABLE IF NOT EXISTS public.user_tasks (
+  user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  id BIGINT NOT NULL,
+  text TEXT NOT NULL CHECK (char_length(text) BETWEEN 1 AND 90),
+  completed BOOLEAN NOT NULL DEFAULT FALSE,
+  position INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (user_id, id)
+);
+CREATE INDEX IF NOT EXISTS user_tasks_user_pos ON public.user_tasks (user_id, position, id);
+ALTER TABLE public.user_tasks ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "Read own tasks" ON public.user_tasks;
+DROP POLICY IF EXISTS "Insert own tasks" ON public.user_tasks;
+DROP POLICY IF EXISTS "Update own tasks" ON public.user_tasks;
+DROP POLICY IF EXISTS "Delete own tasks" ON public.user_tasks;
+CREATE POLICY "Read own tasks" ON public.user_tasks FOR SELECT TO authenticated USING ((SELECT auth.uid()) = user_id);
+CREATE POLICY "Insert own tasks" ON public.user_tasks FOR INSERT TO authenticated WITH CHECK ((SELECT auth.uid()) = user_id);
+CREATE POLICY "Update own tasks" ON public.user_tasks FOR UPDATE TO authenticated USING ((SELECT auth.uid()) = user_id) WITH CHECK ((SELECT auth.uid()) = user_id);
+CREATE POLICY "Delete own tasks" ON public.user_tasks FOR DELETE TO authenticated USING ((SELECT auth.uid()) = user_id);
+REVOKE ALL ON public.user_tasks FROM anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.user_tasks TO authenticated;
 NOTIFY pgrst, 'reload schema';

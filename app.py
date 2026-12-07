@@ -1,5 +1,5 @@
 """
-FocusPulse — Lightweight Python Server with Supabase Database Proxy
+Focuspeak — Lightweight Python Server with Supabase Database Proxy
 Handles ADHD Music/Video API (GET, POST, DELETE) for Main Web App & Admin Portal.
 Runs with standard Python 3. No external dependencies required!
 """
@@ -11,9 +11,6 @@ import urllib.error
 import json
 import os
 import webbrowser
-import sqlite3
-import hashlib
-import hmac
 import re
 import threading
 import secrets
@@ -21,7 +18,7 @@ import time
 from http.cookies import SimpleCookie
 from datetime import datetime, timezone, timedelta
 from uuid import UUID
-from urllib.parse import urlsplit, unquote
+from urllib.parse import urlsplit, unquote, urlencode
 
 from styles import get_stylesheet
 from templates import (
@@ -29,6 +26,7 @@ from templates import (
     render_ai_coach_page,
     render_analytics_page,
     render_index_page,
+    render_timer_page,
 )
 
 PORT = 8000
@@ -36,7 +34,7 @@ DIRECTORY = os.path.dirname(os.path.abspath(__file__))
 
 def _read_config(name, default=""):
     val = os.environ.get(name, "")
-    if not val:
+    if not val and os.environ.get("VERCEL") != "1":
         env_path = os.path.join(DIRECTORY, ".env")
         if os.path.exists(env_path):
             with open(env_path, encoding="utf-8") as env_file:
@@ -49,6 +47,7 @@ def _read_config(name, default=""):
 SUPABASE_URL = _read_config("SUPABASE_URL", "https://iebrbiqssxhqeowjqnkp.supabase.co").rstrip("/")
 SUPABASE_KEY = _read_config("SUPABASE_PUBLISHABLE_KEY", "sb_publishable_Lnc8v_dTb1A1P8tHXsXI0g_2NKSaCsy")
 GEMINI_MODEL = _read_config("GEMINI_MODEL", "gemini-flash-lite-latest")
+HOSTED = os.environ.get("VERCEL") == "1"
 SESSIONS = {}
 LOGIN_ATTEMPTS = {}
 MEDIA_LOCK = threading.RLock()
@@ -66,6 +65,8 @@ def get_local_media():
     return DEFAULT_MEDIA
 
 def save_local_media(items):
+    if HOSTED:
+        return  # Vercel filesystem is read-only; hosted writes persist in Supabase.
     with open(LOCAL_STORE, "w", encoding="utf-8") as f:
         json.dump(items, f, indent=2)
 
@@ -92,31 +93,15 @@ def supabase_request(endpoint, method="GET", data=None, token=None, ignore_dupli
     except Exception as e:
         return {"error": str(e)}, 500
 
-def student_database():
-    db = sqlite3.connect(os.path.join(DIRECTORY, "students.sqlite3"))
-    db.execute("CREATE TABLE IF NOT EXISTS students (id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT NOT NULL, salt TEXT NOT NULL, password_hash TEXT NOT NULL)")
-    if "role" not in {column[1] for column in db.execute("PRAGMA table_info(students)")}:
-        db.execute("ALTER TABLE students ADD COLUMN role TEXT NOT NULL DEFAULT 'student'")
-    db.execute("CREATE TABLE IF NOT EXISTS analytics_events (user_id TEXT NOT NULL REFERENCES students(id), id TEXT NOT NULL, day TEXT NOT NULL, kind TEXT NOT NULL, seconds INTEGER NOT NULL, PRIMARY KEY (user_id, id))")
-    return db
 
-
-def student_password(password, salt):
-    return hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=16384, r=8, p=1).hex()
-
-
-def student_user(row):
-    return {"id": row[0], "email": row[1], "user_metadata": {"name": row[2]}, "app_metadata": {"role": row[3]}}
-
-
-class FocusPulseHandler(http.server.SimpleHTTPRequestHandler):
+class FocuspeakHandler(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=DIRECTORY, **kwargs)
 
     def end_headers(self):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
-        if unquote(urlsplit(self.path).path) in ("/", "/index.html", "/client.py", "/style.css", "/ai-coach", "/ai-coach.html", "/analytics", "/analytics.html", "/admin", "/admin/", "/admin.html"):
+        if unquote(urlsplit(self.path).path) in ("/", "/index.html", "/client.py", "/style.css", "/manifest.json", "/sw.js", "/timer", "/timer.html", "/ai-coach", "/ai-coach.html", "/analytics", "/analytics.html", "/admin", "/admin/", "/admin.html"):
             self.send_header("Cache-Control", "no-store")
         super().end_headers()
 
@@ -126,9 +111,7 @@ class FocusPulseHandler(http.server.SimpleHTTPRequestHandler):
             cookie.load(self.headers.get("Cookie", ""))
         except Exception:
             pass
-        theme = cookie["focuspulse-theme"].value if "focuspulse-theme" in cookie else "dark"
-        palette = cookie["focuspulse-palette"].value if "focuspulse-palette" in cookie else "original"
-        return theme, palette
+        return cookie["focuspeak-theme"].value if "focuspeak-theme" in cookie else "dark"
 
     def _send_bytes(self, payload, content_type, send_body=True):
         self.send_response(200)
@@ -139,10 +122,12 @@ class FocusPulseHandler(http.server.SimpleHTTPRequestHandler):
             self.wfile.write(payload)
 
     def _serve_python_page_or_asset(self, path, send_body=True):
-        theme, palette = self._theme_prefs()
+        theme = self._theme_prefs()
         pages = {
             "/": render_index_page,
             "/index.html": render_index_page,
+            "/timer": render_timer_page,
+            "/timer.html": render_timer_page,
             "/ai-coach": render_ai_coach_page,
             "/ai-coach.html": render_ai_coach_page,
             "/analytics": render_analytics_page,
@@ -151,10 +136,10 @@ class FocusPulseHandler(http.server.SimpleHTTPRequestHandler):
         if path in ("/admin", "/admin/", "/admin.html"):
             if not self._require_admin():
                 return True
-            self._send_bytes(render_admin_page(theme, palette).encode("utf-8"), "text/html; charset=utf-8", send_body)
+            self._send_bytes(render_admin_page(theme).encode("utf-8"), "text/html; charset=utf-8", send_body)
             return True
         if path in pages:
-            self._send_bytes(pages[path](theme, palette).encode("utf-8"), "text/html; charset=utf-8", send_body)
+            self._send_bytes(pages[path](theme).encode("utf-8"), "text/html; charset=utf-8", send_body)
             return True
         if path == "/style.css":
             self._send_bytes(get_stylesheet(), "text/css; charset=utf-8", send_body)
@@ -164,6 +149,20 @@ class FocusPulseHandler(http.server.SimpleHTTPRequestHandler):
             with open(client_path, "rb") as f:
                 self._send_bytes(f.read(), "text/x-python; charset=utf-8", send_body)
             return True
+        static_assets = {
+            "/manifest.json": ("manifest.json", "application/manifest+json; charset=utf-8"),
+            "/sw.js": ("sw.js", "application/javascript; charset=utf-8"),
+            "/media/icon.svg": (os.path.join("media", "icon.svg"), "image/svg+xml"),
+            "/media/icon-192.png": (os.path.join("media", "icon-192.png"), "image/png"),
+            "/media/icon-512.png": (os.path.join("media", "icon-512.png"), "image/png"),
+        }
+        if path in static_assets:
+            rel_path, mime = static_assets[path]
+            asset_path = os.path.join(DIRECTORY, rel_path)
+            if os.path.isfile(asset_path):
+                with open(asset_path, "rb") as f:
+                    self._send_bytes(f.read(), mime, send_body)
+                return True
         return False
 
     def _auth_request(self, endpoint, data=None, token=None):
@@ -191,7 +190,7 @@ class FocusPulseHandler(http.server.SimpleHTTPRequestHandler):
             "over_email_send_rate_limit": "Confirmation email limit reached. Please wait before trying again. The site owner needs to configure Supabase email delivery (SMTP).",
             "over_request_rate_limit": "Too many authentication requests. Please wait before trying again.",
             "email_not_confirmed": "Please confirm your email before logging in. Check your inbox and spam folder for the confirmation link.",
-            "invalid_credentials": "Incorrect email or password. Accounts created only on localhost must be registered separately on this live site.",
+            "invalid_credentials": "Incorrect email or password.",
             "user_already_exists": "This account already exists. Please log in.",
             "email_exists": "This account already exists. Please log in.",
             "email_address_invalid": "Please enter a valid email address.",
@@ -208,19 +207,17 @@ class FocusPulseHandler(http.server.SimpleHTTPRequestHandler):
         cookie = SimpleCookie()
         try:
             cookie.load(self.headers.get("Cookie", ""))
-            sid = cookie["focuspulse_session"].value
+            sid = cookie["focuspeak_session"].value
         except (KeyError, ValueError):
             return None
+        if HOSTED:
+            user = self._auth_request("user", token=sid)
+            return {"token": sid, "user": user} if user and user.get("id") else None
         session = SESSIONS.get(sid)
         if not session or session["expires"] <= time.time():
             SESSIONS.pop(sid, None)
             return None
-        if session.get("student_id"):
-            with student_database() as db:
-                row = db.execute("SELECT id, email, name, role FROM students WHERE id = ?", (session["student_id"],)).fetchone()
-            user = student_user(row) if row else None
-        else:
-            user = self._auth_request("user", token=session["token"])
+        user = self._auth_request("user", token=session["token"])
         if not user or not user.get("id"):
             SESSIONS.pop(sid, None)
             return None
@@ -239,12 +236,12 @@ class FocusPulseHandler(http.server.SimpleHTTPRequestHandler):
     def _same_origin(self):
         origin = self.headers.get("Origin")
         fetch_site = self.headers.get("Sec-Fetch-Site")
-        host = self.headers.get("Host")
+        host = self.headers.get("X-Forwarded-Host", self.headers.get("Host")) if HOSTED else self.headers.get("Host")
         return fetch_site not in ("cross-site", "same-site") and (not origin or urlsplit(origin).netloc == host)
 
-    def _body(self):
+    def _body(self, max_bytes=16384):
         length = int(self.headers.get("Content-Length", "0"))
-        if not 0 < length <= 16384:
+        if not 0 < length <= max_bytes:
             raise ValueError("Invalid request size")
         body = json.loads(self.rfile.read(length))
         if not isinstance(body, dict):
@@ -259,35 +256,29 @@ class FocusPulseHandler(http.server.SimpleHTTPRequestHandler):
             self._send_json({"user": {"name": user.get("user_metadata", {}).get("name") or user.get("email", "User").split("@")[0],
                 "admin": user.get("app_metadata", {}).get("role") == "admin", "id": user["id"]} if user else None})
             return
+        if path == "/api/tasks":
+            session = self._session()
+            if not session:
+                self._send_json({"error": "Log in to sync tasks."}, 401)
+                return
+            rows, code = supabase_request("user_tasks?select=id,text,completed&order=position.asc,id.desc", token=session["token"])
+            if code >= 400 or not isinstance(rows, list):
+                self._send_json({"error": "Tasks database needs setup. Run the user_tasks section of schema.sql in Supabase."}, 503)
+            else:
+                self._send_json({"tasks": [{"id": r["id"], "text": r["text"], "completed": bool(r.get("completed"))} for r in rows]})
+            return
         if path == "/api/analytics":
             session = self._session()
             if not session:
                 self._send_json({"error": "Log in to view your analytics."}, 401)
                 return
-            since = (datetime.now(timezone.utc).date() - timedelta(days=31)).isoformat()
-            if session.get("student_id"):
-                with student_database() as db:
-                    rows = db.execute("SELECT day, kind, SUM(seconds), COUNT(*) FROM analytics_events WHERE user_id = ? AND day >= ? GROUP BY day, kind ORDER BY day", (session["user"]["id"], since)).fetchall()
-                daily = {}
-                for day, kind, seconds, count in rows:
-                    entry = daily.setdefault(day, {"day": day, "focus_mode_seconds": 0, "focus_seconds": 0, "break_seconds": 0, "sessions": 0})
-                    field = {"focus_mode": "focus_mode_seconds", "pomodoro_focus": "focus_seconds", "short_break": "break_seconds", "long_break": "break_seconds", "completed_session": "sessions"}[kind]
-                    entry[field] += count if kind == "completed_session" else seconds
-                self._send_json({"daily": list(daily.values())})
+            rows, code = supabase_request("rpc/my_analytics", method="POST", data={}, token=session["token"])
+            if code >= 400:
+                self._send_json({"error": "Analytics database needs setup. Run the analytics section of schema.sql in Supabase."}, 503)
             else:
-                rows, code = supabase_request("rpc/my_analytics", method="POST", data={}, token=session["token"])
-                if code >= 400:
-                    self._send_json({"error": "Analytics database needs setup. Run the analytics section of schema.sql in Supabase."}, 503)
-                else:
-                    self._send_json({"daily": rows})
+                self._send_json({"daily": rows})
             return
         if path == "/api/media":
-            with student_database() as db:
-                db.execute("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-                local_library = db.execute("SELECT value FROM app_settings WHERE key = 'media_source'").fetchone()
-            if local_library and local_library[0] == "local":
-                self._send_json(get_local_media())
-                return
             res, code = supabase_request("media?select=*&order=id.desc")
             if code == 200 and isinstance(res, list):
                 local_items = [item for item in get_local_media() if item.get("local_managed")]
@@ -320,6 +311,47 @@ class FocusPulseHandler(http.server.SimpleHTTPRequestHandler):
         if not self._same_origin():
             self._send_json({"error": "Cross-origin request denied"}, 403)
             return
+        if self.path == "/api/tasks":
+            session = self._session()
+            if not session:
+                self._send_json({"error": "Log in to sync tasks."}, 401)
+                return
+            try:
+                body = self._body(max_bytes=65536)
+                tasks = body.get("tasks")
+                if not isinstance(tasks, list) or len(tasks) > 200:
+                    raise ValueError()
+                clean = []
+                seen_ids = set()
+                for task in tasks:
+                    if not isinstance(task, dict):
+                        raise ValueError()
+                    tid = task.get("id")
+                    text = task.get("text")
+                    completed = task.get("completed")
+                    if type(tid) is not int or tid < 0 or tid in seen_ids or not isinstance(text, str) or type(completed) is not bool:
+                        raise ValueError()
+                    trimmed = text.strip()
+                    if not 1 <= len(trimmed) <= 90:
+                        raise ValueError()
+                    seen_ids.add(tid)
+                    clean.append({"id": tid, "text": trimmed, "completed": completed})
+            except (ValueError, TypeError, KeyError, UnicodeError):
+                self._send_json({"error": "Invalid tasks payload."}, 400)
+                return
+            uid = str(UUID(session["user"]["id"]))
+            _, del_code = supabase_request(f"user_tasks?user_id=eq.{uid}", method="DELETE", token=session["token"])
+            if del_code >= 400:
+                self._send_json({"error": "Tasks could not sync. Run the user_tasks section of schema.sql in Supabase."}, 503)
+                return
+            if clean:
+                rows = [{"user_id": uid, "id": t["id"], "text": t["text"], "completed": t["completed"], "position": idx} for idx, t in enumerate(clean)]
+                _, ins_code = supabase_request("user_tasks", method="POST", data=rows, token=session["token"])
+                if ins_code >= 400:
+                    self._send_json({"error": "Tasks could not sync to Supabase."}, 503)
+                    return
+            self._send_json({"saved": True})
+            return
         if self.path == "/api/analytics":
             session = self._session()
             if not session:
@@ -351,20 +383,16 @@ class FocusPulseHandler(http.server.SimpleHTTPRequestHandler):
             except (ValueError, TypeError, KeyError, UnicodeError):
                 self._send_json({"error": "Invalid analytics events."}, 400)
                 return
-            if session.get("student_id"):
-                with student_database() as db:
-                    db.executemany("INSERT OR IGNORE INTO analytics_events (user_id,id,day,kind,seconds) VALUES (:user_id,:id,:day,:kind,:seconds)", records)
-            else:
-                _, code = supabase_request("analytics_events?on_conflict=user_id,id", method="POST", data=records, token=session["token"], ignore_duplicates=True)
-                if code >= 400:
-                    self._send_json({"error": "Analytics could not sync. The analytics database may need setup."}, 503)
-                    return
+            _, code = supabase_request("analytics_events?on_conflict=user_id,id", method="POST", data=records, token=session["token"], ignore_duplicates=True)
+            if code >= 400:
+                self._send_json({"error": "Analytics could not sync. The analytics database may need setup."}, 503)
+                return
             self._send_json({"saved": True})
             return
         if self.path == "/api/coach":
             key = _read_config("GEMINI_API_KEY")
             if not key:
-                self._send_json({"error": "AI Coach is not configured. Set GEMINI_API_KEY on the server."}, 503)
+                self._send_json({"error": "FocusBot is not configured. Set GEMINI_API_KEY on the server."}, 503)
                 return
             try:
                 body = self._body()
@@ -386,11 +414,16 @@ class FocusPulseHandler(http.server.SimpleHTTPRequestHandler):
             return
         if self.path == "/api/logout":
             cookie = SimpleCookie(self.headers.get("Cookie", ""))
-            if "focuspulse_session" in cookie:
-                token = cookie["focuspulse_session"].value
-                SESSIONS.pop(token, None)
-            secure = "; Secure" if os.environ.get("FOCUSPULSE_SECURE_COOKIE") == "1" else ""
-            self._send_json({"success": True}, cookie="focuspulse_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0" + secure)
+            if "focuspeak_session" in cookie:
+                sid = cookie["focuspeak_session"].value
+                if HOSTED:
+                    self._auth_request("logout?scope=local", data={}, token=sid)
+                else:
+                    session = SESSIONS.pop(sid, None)
+                    if session and session.get("token"):
+                        self._auth_request("logout?scope=local", data={}, token=session["token"])
+            secure = "; Secure" if HOSTED or os.environ.get("FOCUSPEAK_SECURE_COOKIE") == "1" else ""
+            self._send_json({"success": True}, cookie="focuspeak_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0" + secure)
             return
         if self.path not in ("/api/login", "/api/signup", "/api/media"):
             self.send_error(404)
@@ -425,28 +458,31 @@ class FocusPulseHandler(http.server.SimpleHTTPRequestHandler):
                     self._send_json({"error": "Enter your name, a valid email and a password of at least 8 characters."}, 400)
                     return
                 email = body["email"].strip().casefold()
-                salt = secrets.token_hex(16)
-                student_id = secrets.token_urlsafe(24)
-                with student_database() as db:
-                    try:
-                        db.execute("INSERT INTO students (id, email, name, salt, password_hash) VALUES (?, ?, ?, ?, ?)",
-                            (student_id, email, name.strip(), salt, student_password(body["password"], salt)))
-                    except sqlite3.IntegrityError:
-                        self._send_json({"error": "This email already has an account. Please log in."}, 409)
+                host = self.headers.get("X-Forwarded-Host", self.headers.get("Host", f"localhost:{PORT}")) if HOSTED else self.headers.get("Host", f"localhost:{PORT}")
+                scheme = "https" if HOSTED else "http"
+                redirect = f"{scheme}://{host}/"
+                result = self._auth_request(
+                    "signup?" + urlencode({"redirect_to": redirect}),
+                    {"email": email, "password": body["password"], "data": {"name": name.strip()}},
+                )
+                if self._send_auth_error(result):
+                    return
+                if not result or not (result.get("id") or result.get("user", {}).get("id")):
+                    self._send_json({"error": "Unable to register with Supabase. Check your details or log in if you already registered."}, 400)
+                    return
+                if not result.get("access_token"):
+                    login_res = self._auth_request("token?grant_type=password", {"email": email, "password": body["password"]})
+                    if login_res and login_res.get("access_token"):
+                        result = login_res
+                    else:
+                        self._send_json({"success": True, "confirmation_required": True})
                         return
-                result = {"access_token": "local-student", "student_id": student_id, "expires_in": 3600}
             else:
                 email = body["email"].strip().casefold()
                 if len(body["password"]) > 1024:
                     self._send_json({"error": "Invalid login details"}, 400)
                     return
-                with student_database() as db:
-                    row = db.execute("SELECT id, salt, password_hash FROM students WHERE email = ?", (email,)).fetchone()
-                if row:
-                    valid = hmac.compare_digest(student_password(body["password"], row[1]), row[2])
-                    result = {"access_token": "local-student", "student_id": row[0], "expires_in": 3600} if valid else None
-                else:
-                    result = self._auth_request("token?grant_type=password", {"email": email, "password": body["password"]})
+                result = self._auth_request("token?grant_type=password", {"email": email, "password": body["password"]})
             if self._send_auth_error(result):
                 return
             if not result or not result.get("access_token"):
@@ -455,11 +491,12 @@ class FocusPulseHandler(http.server.SimpleHTTPRequestHandler):
             LOGIN_ATTEMPTS.pop(address, None)
             for expired in [key for key, value in SESSIONS.items() if value["expires"] <= time.time()]:
                 SESSIONS.pop(expired, None)
-            sid = secrets.token_urlsafe(32)
+            sid = result["access_token"] if HOSTED else secrets.token_urlsafe(32)
             lifetime = min(int(result.get("expires_in", 3600)), 3600)
-            SESSIONS[sid] = {"token": result["access_token"], "student_id": result.get("student_id"), "expires": time.time() + lifetime}
-            secure = "; Secure" if os.environ.get("FOCUSPULSE_SECURE_COOKIE") == "1" else ""
-            self._send_json({"success": True}, cookie=f"focuspulse_session={sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age={lifetime}" + secure)
+            if not HOSTED:
+                SESSIONS[sid] = {"token": result["access_token"], "expires": time.time() + lifetime}
+            secure = "; Secure" if HOSTED or os.environ.get("FOCUSPEAK_SECURE_COOKIE") == "1" else ""
+            self._send_json({"success": True}, cookie=f"focuspeak_session={sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age={lifetime}" + secure)
             return
         if (not all(isinstance(body.get(k), str) and 0 < len(body[k]) <= 2048 for k in ("title", "url", "type"))
                 or body["type"] not in ("audio", "video") or (urlsplit(body["url"]).scheme != "https" and body["url"] != "/media/adhd-focus-lofi.mp3")):
@@ -479,16 +516,6 @@ class FocusPulseHandler(http.server.SimpleHTTPRequestHandler):
             if not host or not valid:
                 self._send_json({"error": "Use a valid YouTube video URL or a direct MP4, WebM or Ogg video URL."}, 400)
                 return
-        if session.get("student_id"):
-            # Authenticated local admins use the existing persistent media store.
-            with MEDIA_LOCK:
-                items = get_local_media()
-                item["id"] = max([int(i.get("id", 0)) for i in items] + [int(time.time() * 1000)]) + 1
-                item["local_managed"] = True
-                items.insert(0, item)
-                save_local_media(items)
-            self._send_json(item, 201)
-            return
         res, code = supabase_request("media", method="POST", data=item, token=session["token"])
         # Never turn database authorization failures into successful local writes.
         if code >= 400:
@@ -511,16 +538,6 @@ class FocusPulseHandler(http.server.SimpleHTTPRequestHandler):
         if not self.path.startswith("/api/media/") or not item_id.isdigit():
             self.send_error(404)
             return
-        if session.get("student_id"):
-            with MEDIA_LOCK:
-                items = get_local_media()
-                target = next((i for i in items if str(i.get("id")) == item_id), None)
-                if not target or not target.get("local_managed"):
-                    self._send_json({"error": "This remote entry requires a Supabase admin account."}, 403)
-                    return
-                save_local_media([i for i in items if str(i.get("id")) != item_id])
-            self._send_json({"success": True, "deleted_id": item_id})
-            return
         _, code = supabase_request(f"media?id=eq.{item_id}", method="DELETE", token=session["token"])
         if code >= 400:
             self._send_json({"error": "Database delete failed"}, code)
@@ -541,14 +558,14 @@ class FocusPulseHandler(http.server.SimpleHTTPRequestHandler):
             self.wfile.write(payload)
 
 def main():
-    socketserver.ThreadingTCPServer.allow_reuse_address = True
-    with socketserver.ThreadingTCPServer(("", PORT), FocusPulseHandler) as httpd:
+    socketserver.ThreadingTCPServer.allow_reuse_address = os.name != "nt"
+    with socketserver.ThreadingTCPServer(("", PORT), FocuspeakHandler) as httpd:
         url = f"http://localhost:{PORT}"
-        print(f"[FocusPulse] Website running at: {url}")
-        print(f"[FocusPulse] Admin Portal running at: {url}/admin")
+        print(f"[Focuspeak] Website running at: {url}")
+        print(f"[Focuspeak] Admin Portal running at: {url}/admin")
         project_ref = (urlsplit(SUPABASE_URL).hostname or "").split(".")[0] or "supabase"
-        print(f"[FocusPulse] Connected to Supabase Project: {project_ref}")
-        print("[FocusPulse] Press Ctrl+C to stop the server.")
+        print(f"[Focuspeak] Connected to Supabase Project: {project_ref}")
+        print("[Focuspeak] Press Ctrl+C to stop the server.")
         try:
             webbrowser.open(url)
         except Exception:
@@ -556,7 +573,7 @@ def main():
         try:
             httpd.serve_forever()
         except KeyboardInterrupt:
-            print("\n[FocusPulse] Server stopped.")
+            print("\n[Focuspeak] Server stopped.")
 
 if __name__ == "__main__":
     main()

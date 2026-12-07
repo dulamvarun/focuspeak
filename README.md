@@ -1,4 +1,4 @@
-# ⚡ FocusPulse — Minimal AI Study Partner
+# ⚡ Focuspeak — Minimal AI Study Partner
 
 A lightweight, minimal, and beautiful study partner web application. Includes an interactive Pomodoro timer, AI study coach tips, and habit stats in a clean glassmorphic UI.
 
@@ -40,8 +40,12 @@ Everything is minimal and easy to understand:
 - **Zero Dependencies** — Runs out of the box with standard Python.
 
 
-## Local authentication & configuration
+## Authentication & configuration
 
-Local development keeps a private `students.sqlite3` database with salted scrypt password hashes, and optionally connects to Supabase for media and admin authentication. Sessions use `HttpOnly`, `SameSite=Strict` cookies and expire within one hour.
+User accounts, synced tasks, media library, and analytics use Supabase (`SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY`). Sessions use `HttpOnly`, `SameSite=Strict` cookies and expire within one hour.
 
-Set `GEMINI_API_KEY` (and optionally `GEMINI_MODEL`, `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`) in a local `.env` file or environment variables. Run `schema.sql` in your Supabase SQL editor if you want to initialize the Supabase media and analytics tables. Never put service-role keys or admin passwords in frontend code. Back up local account data separately if needed; do not commit `.env` or `students.sqlite3` to Git.
+Set `GEMINI_API_KEY` (and optionally `GEMINI_MODEL`, `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`) in a local `.env` file or Vercel Environment Variables. Run `schema.sql` in your Supabase SQL editor to initialize the media, analytics, and synced tasks tables. Never put service-role keys or admin passwords in frontend code, and do not commit `.env` to Git.
+
+## Deploy on Vercel
+
+`vercel.json` and `api/index.py` route requests through `FocuspeakHandler`. In Vercel Project Settings, use the **Other** framework preset (no build command), set `GEMINI_API_KEY` in Environment Variables, and deploy `main`.

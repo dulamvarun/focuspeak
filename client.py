@@ -1,6 +1,6 @@
-"""FocusPulse — 100% Python Browser Client (executed via PyScript / Pyodide).
+"""Focuspeak — 100% Python Browser Client (executed via PyScript / Pyodide).
 
-Replaces all frontend JavaScript, including theme/palette switching, Pomodoro timer,
+Replaces all frontend JavaScript, including theme switching, Pomodoro timer,
 ADHD task list, background audio & Study With Me video player, AI Study Coach
 with pure-Python safe Markdown rendering, Focus Mode, Analytics charts,
 authentication, and Admin Portal management.
@@ -18,12 +18,15 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 from js import (
     Audio,
+    Blob,
     Object,
+    URL,
     confirm,
     document,
     fetch,
     localStorage,
     location,
+    navigator,
     sessionStorage,
     window,
 )
@@ -285,16 +288,20 @@ def render_safe_markdown(raw_text: str) -> str:
 # =============================================================================
 
 
-class FocusPulseApp:
+class FocuspeakApp:
     def __init__(self):
         self.html_root = document.documentElement
-        self.palette_select = None
 
         # Analytics state
         self.analytics_state = None
+        self.guest_analytics_key = "focuspeak-guest-analytics-v1"
+        self.daily_goal_key = "focuspeak-daily-goal-minutes"
+        self.analytics_rows = []
 
         # Auth state
         self.creating_account = False
+        self.current_user_id = None
+        self.install_prompt = None
 
         # Media & Video state
         self.audio_obj = Audio.new()
@@ -309,12 +316,12 @@ class FocusPulseApp:
         self.youtube_listen_timer = None
 
         # Tasks state
-        self.tasks_storage_key = "focuspulse-tasks"
+        self.tasks_storage_key = "focuspeak-tasks"
         self.current_filter = "all"
         self.tasks = []
 
         # Timer state
-        self.settings_key = "focuspulse-timer-settings"
+        self.settings_key = "focuspeak-timer-settings"
         self.timer_settings = {"focus": 1500, "short": 300, "long": 900}
         self.total_time = 1500
         self.time_left = 1500
@@ -333,8 +340,11 @@ class FocusPulseApp:
         self.ai_placeholder = document.createComment("ai-coach-placeholder")
 
     def start(self):
+        if location.pathname in ("/", "/index.html") and location.hash == "#timer-demo":
+            location.replace("/timer")
+            return
         self.cache_elements()
-        self.init_theme_and_palette()
+        self.init_theme()
         self.init_analytics_hooks()
         self.init_auth()
         self.init_navigation_and_player_ui()
@@ -344,6 +354,8 @@ class FocusPulseApp:
         self.init_focus_mode()
         self.init_admin_portal()
         self.init_analytics_dashboard()
+        self.init_keyboard_shortcuts()
+        self.init_pwa()
 
         if self.track_select is not None or self.media_table_body is not None:
             asyncio.ensure_future(self.load_supabase_media())
@@ -437,57 +449,30 @@ class FocusPulseApp:
         self.focus_tasks_toggle = g("focusTasksToggle")
         self.focus_ai_toggle = g("focusAIToggle")
         self.focus_content = g("focusContent")
+        self.install_app_btn = g("installAppBtn")
         self.timer_card = _dom(document.querySelector(".timer-card"))
         self.tasks_sidebar = g("tasksSidebar")
         self.ai_coach = g("ai-coach")
 
     # -------------------------------------------------------------------------
-    # Theme & Palette Switcher
+    # Theme Switcher
     # -------------------------------------------------------------------------
 
     def set_theme(self, theme):
         theme = "light" if theme == "light" else "dark"
         self.html_root.setAttribute("data-theme", theme)
-        safe_storage_set(localStorage, "focuspulse-theme", theme)
-        document.cookie = f"focuspulse-theme={theme}; Path=/; SameSite=Lax; Max-Age=31536000"
+        safe_storage_set(localStorage, "focuspeak-theme", theme)
+        document.cookie = f"focuspeak-theme={theme}; Path=/; SameSite=Lax; Max-Age=31536000"
         if self.theme_icon is not None:
             self.theme_icon.className = "fa-solid fa-sun" if theme == "dark" else "fa-solid fa-moon"
         if self.theme_toggle is not None:
             self.theme_toggle.title = "Switch to light mode" if theme == "dark" else "Switch to dark mode"
 
-    def set_palette(self, palette):
-        palette = "original" if palette == "original" else "rowdy"
-        self.html_root.setAttribute("data-palette", palette)
-        safe_storage_set(localStorage, "focuspulse-palette", palette)
-        document.cookie = f"focuspulse-palette={palette}; Path=/; SameSite=Lax; Max-Age=31536000"
-        if self.palette_select is not None:
-            self.palette_select.value = palette
-
-    def init_theme_and_palette(self):
-        saved_theme = safe_storage_get(localStorage, "focuspulse-theme", "dark")
+    def init_theme(self):
+        saved_theme = safe_storage_get(localStorage, "focuspeak-theme", "dark")
         self.set_theme(saved_theme)
-        saved_palette = safe_storage_get(localStorage, "focuspulse-palette", "original")
-        self.set_palette(saved_palette)
 
         if self.theme_toggle is not None:
-            sel = document.createElement("select")
-            sel.className = "palette-select"
-            sel.setAttribute("aria-label", "Color theme")
-            sel.title = "Choose color theme"
-            for value, label in [("rowdy", "Rowdy Energy"), ("original", "Original")]:
-                option = document.createElement("option")
-                option.value = value
-                option.textContent = label
-                sel.append(option)
-            sel.value = self.html_root.getAttribute("data-palette") or "original"
-            self.palette_select = sel
-
-            bind(sel, "change", lambda _e: self.set_palette(sel.value))
-            controls = document.createElement("span")
-            controls.className = "palette-controls"
-            self.theme_toggle.before(controls)
-            controls.append(self.theme_toggle, sel)
-
             def toggle_theme(_e):
                 current = self.html_root.getAttribute("data-theme")
                 self.set_theme("light" if current == "dark" else "dark")
@@ -495,9 +480,7 @@ class FocusPulseApp:
             bind(self.theme_toggle, "click", toggle_theme)
 
         def on_storage(event):
-            if event.key == "focuspulse-palette":
-                self.set_palette(event.newValue)
-            elif event.key == "focuspulse-theme" and event.newValue in ("light", "dark"):
+            if event.key == "focuspeak-theme" and event.newValue in ("light", "dark"):
                 self.set_theme(event.newValue)
 
         bind(window, "storage", on_storage)
@@ -511,53 +494,93 @@ class FocusPulseApp:
         now = dt or datetime.now()
         return now.strftime("%Y-%m-%d")
 
+    def _guest_analytics_map(self):
+        raw = safe_storage_get(localStorage, self.guest_analytics_key, "{}")
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+
+    def _flush_guest_events(self, events):
+        if not events:
+            return
+        by_day = self._guest_analytics_map()
+        field_map = {
+            "focus_mode": "focus_mode_seconds",
+            "pomodoro_focus": "focus_seconds",
+            "short_break": "break_seconds",
+            "long_break": "break_seconds",
+            "completed_session": "sessions",
+        }
+        for ev in events:
+            day = ev.get("day")
+            kind = ev.get("kind")
+            field = field_map.get(kind)
+            if not day or not field:
+                continue
+            entry = by_day.setdefault(
+                day,
+                {"day": day, "focus_mode_seconds": 0, "focus_seconds": 0, "break_seconds": 0, "sessions": 0},
+            )
+            entry[field] = int(entry.get(field, 0) or 0) + (1 if kind == "completed_session" else int(ev.get("seconds", 0) or 0))
+        cutoff = self.analytics_day(datetime.now() - timedelta(days=90))
+        trimmed = {d: v for d, v in by_day.items() if d >= cutoff}
+        safe_storage_set(localStorage, self.guest_analytics_key, json.dumps(trimmed))
+
     def persist_analytics(self, state):
         if not state:
             return
         safe_storage_set(
             sessionStorage,
-            f"focuspulse-analytics-{state['userId']}",
+            f"focuspeak-analytics-{state['userId']}",
             json.dumps({"pending": state["pending"], "buckets": state["buckets"]}),
         )
 
     def set_analytics_user(self, user):
         uid = user.get("id") if isinstance(user, dict) else None
-        if self.analytics_state and self.analytics_state["userId"] == uid:
-            return
-        if not self.analytics_state and not uid:
+        target_id = uid or "guest"
+        if self.analytics_state and self.analytics_state["userId"] == target_id:
             return
         self.persist_analytics(self.analytics_state)
         self.analytics_state = None
-        if not uid:
-            return
-        raw = safe_storage_get(sessionStorage, f"focuspulse-analytics-{uid}", "{}")
+        raw = safe_storage_get(sessionStorage, f"focuspeak-analytics-{target_id}", "{}")
         try:
             saved = json.loads(raw)
         except Exception:
             saved = {}
         self.analytics_state = {
-            "userId": uid,
+            "userId": target_id,
+            "guest": not bool(uid),
             "pending": saved.get("pending") if isinstance(saved.get("pending"), list) else [],
             "buckets": saved.get("buckets") if isinstance(saved.get("buckets"), dict) else {},
             "syncing": False,
         }
-        asyncio.ensure_future(self.sync_analytics())
+        if uid:
+            asyncio.ensure_future(self.sync_analytics())
 
     def track_analytics(self, kind, seconds=1):
+        if not self.analytics_state:
+            self.set_analytics_user(None)
         state = self.analytics_state
-        if not state:
-            return
         day = self.analytics_day()
         if kind == "completed_session":
-            state["pending"].append({"id": str(uuid.uuid4()), "day": day, "kind": kind, "seconds": 0})
+            ev = {"id": str(uuid.uuid4()), "day": day, "kind": kind, "seconds": 0}
+            if state.get("guest"):
+                self._flush_guest_events([ev])
+            else:
+                state["pending"].append(ev)
         else:
             key = f"{day}:{kind}"
             event = state["buckets"].setdefault(
                 key, {"id": str(uuid.uuid4()), "day": day, "kind": kind, "seconds": 0}
             )
             event["seconds"] += seconds
-            if event["seconds"] >= 15:
-                state["pending"].append(event)
+            if event["seconds"] >= (5 if state.get("guest") else 15):
+                if state.get("guest"):
+                    self._flush_guest_events([event])
+                else:
+                    state["pending"].append(event)
                 state["buckets"].pop(key, None)
         self.persist_analytics(state)
 
@@ -570,6 +593,11 @@ class FocusPulseApp:
                 state["pending"].append(event)
         state["buckets"] = {}
         if not state["pending"]:
+            return
+        if state.get("guest"):
+            self._flush_guest_events(state["pending"])
+            state["pending"] = []
+            self.persist_analytics(state)
             return
         self.persist_analytics(state)
         state["syncing"] = True
@@ -593,12 +621,13 @@ class FocusPulseApp:
             state["syncing"] = False
 
     def init_analytics_hooks(self):
-        if self.focus_overlay is not None:
-            def tick_focus_mode():
-                if not document.hidden and self.focus_overlay.classList.contains("active"):
-                    self.track_analytics("focus_mode")
+        if self.focus_overlay is not None or self.timer_card is not None:
+            if self.focus_overlay is not None:
+                def tick_focus_mode():
+                    if not document.hidden and self.focus_overlay.classList.contains("active"):
+                        self.track_analytics("focus_mode")
 
-            set_interval(tick_focus_mode, 1000)
+                set_interval(tick_focus_mode, 1000)
             set_interval(self.sync_analytics, 15000)
             bind(window, "pagehide", self.sync_analytics)
             bind(
@@ -618,7 +647,11 @@ class FocusPulseApp:
                 raise RuntimeError("Session unavailable")
             data = (await resp.json()).to_py()
             user = data.get("user")
+            prev_uid = self.current_user_id
+            self.current_user_id = user.get("id") if isinstance(user, dict) else None
             self.set_analytics_user(user)
+            if self.current_user_id and self.current_user_id != prev_uid and self.tasks_list is not None:
+                await self.load_tasks()
             if _dom(document.getElementById("analyticsDashboard")) is not None:
                 await self.load_analytics()
             if self.login_label is not None:
@@ -630,7 +663,10 @@ class FocusPulseApp:
             for link in document.querySelectorAll("[data-admin-link]"):
                 link.hidden = not bool(user and user.get("admin"))
         except Exception:
+            self.current_user_id = None
             self.set_analytics_user(None)
+            if _dom(document.getElementById("analyticsDashboard")) is not None:
+                await self.load_analytics()
             if self.login_label is not None:
                 self.login_label.textContent = "Login"
             if self.create_account_button is not None:
@@ -643,7 +679,7 @@ class FocusPulseApp:
         form = self.login_form
         form.reset()
         document.getElementById("authTitle").textContent = (
-            "Create your student account" if signup else "Login to FocusPulse"
+            "Create your account" if signup else "Login to Focuspeak"
         )
         document.getElementById("signupNameLabel").hidden = not signup
         name_input = form.elements.namedItem("name")
@@ -687,7 +723,7 @@ class FocusPulseApp:
         except Exception as err:
             msg = str(err)
             if "TypeError" in type(err).__name__ or "Failed to fetch" in msg:
-                error_el.textContent = "Cannot reach FocusPulse. Please reload the page and try again."
+                error_el.textContent = "Cannot reach Focuspeak. Please reload the page and try again."
             else:
                 error_el.textContent = msg
         finally:
@@ -712,7 +748,7 @@ class FocusPulseApp:
         bind(self.login_form, "submit", self.handle_auth_submit, prevent_default=True)
         bind(self.logout_button, "click", self.handle_logout)
 
-        if self.login_button is not None:
+        if self.login_button is not None or self.timer_card is not None:
             asyncio.ensure_future(self.refresh_session())
             bind(window, "focus", self.refresh_session)
 
@@ -765,6 +801,9 @@ class FocusPulseApp:
                 self.render_admin_table(self.media_list)
         except Exception:
             pass
+        finally:
+            if self.mini_player is not None:
+                self.mini_player.classList.remove("is-loading")
 
     def populate_dropdown(self, items):
         if self.track_select is None:
@@ -773,15 +812,29 @@ class FocusPulseApp:
         if not items:
             self.track_select.innerHTML = '<option value="">No media found in Supabase database</option>'
             return
-        for item in items:
-            opt = document.createElement("option")
-            try:
-                opt.value = str(self.media_list.index(item))
-            except ValueError:
-                continue
-            type_icon = "🎬" if item.get("type") == "video" else "🎵"
-            opt.textContent = f"{type_icon} {item.get('title', '')} [{item.get('category') or 'ADHD Focus'}]"
-            self.track_select.appendChild(opt)
+
+        videos = [item for item in items if item.get("type") == "video"]
+        audios = [item for item in items if item.get("type") != "video"]
+        groups = (
+            [("🎬 Study Videos", videos), ("🎵 Focus Audio", audios)]
+            if videos and audios
+            else [(None, items)]
+        )
+        for group_label, group_items in groups:
+            parent = self.track_select
+            if group_label:
+                parent = document.createElement("optgroup")
+                parent.label = group_label
+                self.track_select.appendChild(parent)
+            for item in group_items:
+                opt = document.createElement("option")
+                try:
+                    opt.value = str(self.media_list.index(item))
+                except ValueError:
+                    continue
+                type_icon = "🎬" if item.get("type") == "video" else "🎵"
+                opt.textContent = f"{type_icon} {item.get('title', '')} [{item.get('category') or 'ADHD Focus'}]"
+                parent.appendChild(opt)
 
     def select_track(self, index, auto_play=True):
         if not self.media_list:
@@ -795,6 +848,9 @@ class FocusPulseApp:
         track = self.media_list[index]
         title = track.get("title", "")
         category = track.get("category") or "ADHD Focus"
+        type_icon = "🎬" if track.get("type") == "video" else "🎵"
+        total = len(self.media_list)
+        mini_sub = f"{type_icon} {category} · {index + 1}/{total}" if total > 1 else f"{type_icon} {category}"
 
         if self.current_track_title is not None:
             self.current_track_title.textContent = title
@@ -803,7 +859,7 @@ class FocusPulseApp:
         if self.mini_track_title is not None:
             self.mini_track_title.textContent = title
         if self.mini_track_category is not None:
-            self.mini_track_category.textContent = category
+            self.mini_track_category.textContent = mini_sub
         if self.track_select is not None:
             self.track_select.value = str(index)
 
@@ -843,7 +899,7 @@ class FocusPulseApp:
 
     def youtube_blocked(self, code=None):
         messages = {
-            153: "YouTube could not identify this page (Error 153). Reload FocusPulse through http://localhost:8000 or your website address and check that browser privacy settings allow referrers to YouTube.",
+            153: "YouTube could not identify this page (Error 153). Reload Focuspeak through http://localhost:8000 or your website address and check that browser privacy settings allow referrers to YouTube.",
             101: "The video owner does not allow playback on other websites.",
             150: "The video owner does not allow playback on other websites.",
             100: "This video is unavailable, private, or has been removed.",
@@ -885,30 +941,44 @@ class FocusPulseApp:
         }
         if host in yt_hosts:
             parts = [p for p in parsed.path.strip("/").split("/") if p]
+            qs = parse_qs(parsed.query)
             if host == "youtu.be" and len(parts) == 1:
                 vid = parts[0]
             elif len(parts) == 2 and parts[0] in ("embed", "shorts", "live"):
                 vid = parts[1]
             elif parsed.path == "/watch":
-                vid = parse_qs(parsed.query).get("v", [""])[0]
+                vid = qs.get("v", [""])[0]
             else:
                 vid = ""
             if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid or ""):
                 raise ValueError("Please select a valid YouTube video link.")
             if location.protocol not in ("http:", "https:"):
-                raise ValueError("Open FocusPulse through its website address, not as a local HTML file.")
-            query = urlencode(
-                {
-                    "enablejsapi": "1",
-                    "autoplay": "1",
-                    "playsinline": "1",
-                    "origin": location.origin,
-                }
-            )
+                raise ValueError("Open Focuspeak through its website address, not as a local HTML file.")
+            raw_start = qs.get("start", qs.get("t", [""]))[0].strip()
+            start_secs = 0
+            if raw_start.isdigit():
+                start_secs = int(raw_start)
+            elif raw_start:
+                match = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", raw_start, re.I)
+                if match and any(match.groups()):
+                    hours, mins, secs = (int(group or 0) for group in match.groups())
+                    start_secs = hours * 3600 + mins * 60 + secs
+            params = {
+                "enablejsapi": "1",
+                "autoplay": "1",
+                "playsinline": "1",
+                "origin": location.origin,
+            }
+            if start_secs > 0:
+                params["start"] = str(start_secs)
+            query = urlencode(params)
+            watch_url = f"https://www.youtube.com/watch?v={vid}"
+            if start_secs > 0:
+                watch_url += f"&t={start_secs}s"
             return {
                 "youtube": True,
                 "url": f"https://www.youtube.com/embed/{vid}?{query}",
-                "watch": f"https://www.youtube.com/watch?v={vid}",
+                "watch": watch_url,
             }
         if not re.search(r"\.(mp4|webm|ogv|ogg|mov)$", parsed.path, re.I):
             raise ValueError("Unsupported video link. Use a YouTube URL or a direct MP4, WebM or Ogg video.")
@@ -1007,7 +1077,7 @@ class FocusPulseApp:
         if not self.youtube_origin or self.bg_video_iframe is None:
             return
         win = self.bg_video_iframe.contentWindow
-        win.postMessage(json.dumps({"event": "listening", "id": "focuspulse-study"}), self.youtube_origin)
+        win.postMessage(json.dumps({"event": "listening", "id": "focuspeak-study"}), self.youtube_origin)
         for name in ("onStateChange", "onError", "onAutoplayBlocked"):
             win.postMessage(
                 json.dumps({"event": "command", "func": "addEventListener", "args": [name]}),
@@ -1076,17 +1146,13 @@ class FocusPulseApp:
             pass
 
     def init_navigation_and_player_ui(self):
-        for link in document.querySelectorAll('a[href="#timer-demo"]'):
-            def scroll_to_timer(_e):
-                if self.timer_card is None:
-                    return
-                navbar = _dom(document.querySelector(".navbar"))
-                header_h = navbar.getBoundingClientRect().height if navbar is not None else 0
-                top = window.scrollY + self.timer_card.getBoundingClientRect().top - header_h - 16
-                reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches
-                window.scrollTo(js_obj({"top": top, "behavior": "instant" if reduced else "smooth"}))
-
-            bind(link, "click", scroll_to_timer, prevent_default=True)
+        bind(
+            window,
+            "hashchange",
+            lambda _e: location.replace("/timer")
+            if location.pathname in ("/", "/index.html") and location.hash == "#timer-demo"
+            else None,
+        )
 
         bind(
             self.music_toggle,
@@ -1150,15 +1216,7 @@ class FocusPulseApp:
 
             bind(self.volume_slider, "input", on_volume)
 
-        if self.mute_btn is not None:
-            def on_mute(_e):
-                self.audio_obj.muted = not self.audio_obj.muted
-                if self.mute_icon is not None:
-                    self.mute_icon.className = (
-                        "fa-solid fa-volume-xmark" if self.audio_obj.muted else "fa-solid fa-volume-high"
-                    )
-
-            bind(self.mute_btn, "click", on_mute)
+        bind(self.mute_btn, "click", self.toggle_mute)
 
         if self.toggle_bg_video_btn is not None:
             def on_toggle_bg(_e):
@@ -1187,7 +1245,7 @@ class FocusPulseApp:
             window,
             "storage",
             lambda e: asyncio.ensure_future(self.refresh_media_library())
-            if e.key == "focuspulse-media-updated" and self.track_select is not None
+            if e.key == "focuspeak-media-updated" and self.track_select is not None
             else None,
         )
         bind(
@@ -1198,13 +1256,144 @@ class FocusPulseApp:
             else None,
         )
 
-    # -------------------------------------------------------------------------
-    # ADHD Focus Task List
-    # -------------------------------------------------------------------------
+    def toggle_mute(self, _e=None):
+        self.audio_obj.muted = not self.audio_obj.muted
+        if self.mute_icon is not None:
+            self.mute_icon.className = (
+                "fa-solid fa-volume-xmark" if self.audio_obj.muted else "fa-solid fa-volume-high"
+            )
+        if self.mute_btn is not None:
+            self.mute_btn.setAttribute("aria-pressed", "true" if self.audio_obj.muted else "false")
+
+    def init_keyboard_shortcuts(self):
+        def on_keydown(e):
+            if e.ctrlKey or e.metaKey or e.altKey or e.repeat:
+                return
+            active = _dom(document.activeElement)
+            if active is not None:
+                tag = (active.tagName or "").upper()
+                if tag in ("INPUT", "TEXTAREA", "SELECT") or active.isContentEditable:
+                    return
+            if self.settings_modal is not None and self.settings_modal.classList.contains("open"):
+                return
+            if self.login_dialog is not None and getattr(self.login_dialog, "open", False):
+                return
+            key = (e.key or "").lower()
+            if (e.code == "Space" or key == " ") and self.timer_card is not None:
+                e.preventDefault()
+                if self.is_timer_running:
+                    self.pause_timer()
+                else:
+                    self.start_timer()
+            elif key == "r" and self.timer_card is not None:
+                e.preventDefault()
+                self.reset_timer()
+            elif key == "f" and self.focus_overlay is not None:
+                e.preventDefault()
+                if self.focus_active:
+                    self.exit_focus()
+                else:
+                    self.enter_focus_mode()
+            elif key == "m" and (self.mini_player is not None or self.mute_btn is not None):
+                e.preventDefault()
+                self.toggle_mute()
+
+        bind(document, "keydown", on_keydown)
+        window.__focuspeakReady = True
+        if getattr(window, "__focuspeakPendingSpace", False):
+            window.__focuspeakPendingSpace = False
+            if self.timer_card is not None and not self.is_timer_running:
+                self.start_timer()
+
+    def init_pwa(self):
+        try:
+            sw = getattr(navigator, "serviceWorker", None)
+            if not _is_null(sw):
+                sw.register("/sw.js")
+        except Exception:
+            pass
+
+        early_prompt = getattr(window, "__focuspeakInstallPrompt", None)
+        if not _is_null(early_prompt):
+            self.install_prompt = early_prompt
+            if self.install_app_btn is not None:
+                self.install_app_btn.hidden = False
+
+        def on_beforeinstall(e):
+            e.preventDefault()
+            self.install_prompt = e
+            if self.install_app_btn is not None:
+                self.install_app_btn.hidden = False
+
+        bind(window, "beforeinstallprompt", on_beforeinstall)
+        bind(window, "appinstalled", lambda _e: setattr(self.install_app_btn, "hidden", True) if self.install_app_btn is not None else None)
+
+        if self.install_app_btn is not None:
+            try:
+                if window.matchMedia("(display-mode: standalone)").matches:
+                    self.install_app_btn.hidden = True
+            except Exception:
+                pass
+
+            async def on_install(_e):
+                if self.install_prompt is not None:
+                    self.install_prompt.prompt()
+                    try:
+                        choice = await self.install_prompt.userChoice
+                        if getattr(choice, "outcome", "") == "accepted":
+                            self.install_app_btn.hidden = True
+                    except Exception:
+                        pass
+                    self.install_prompt = None
+                else:
+                    window.alert(
+                        "To install Focuspeak as an app, click the Install icon in your browser's address bar or open the browser menu and choose Install Focuspeak."
+                    )
+
+            bind(self.install_app_btn, "click", on_install)
+
+    async def sync_tasks(self):
+        if not self.current_user_id:
+            return
+        try:
+            payload = [
+                {
+                    "id": int(t.get("id", 0)),
+                    "text": str(t.get("text", "")).strip()[:90],
+                    "completed": bool(t.get("completed", False)),
+                }
+                for t in self.tasks[:200]
+                if str(t.get("text", "")).strip()
+            ]
+            await api_fetch("/api/tasks", method="POST", payload={"tasks": payload}, keepalive=True)
+        except Exception:
+            pass
+
+    async def load_tasks(self):
+        if not self.current_user_id:
+            return
+        try:
+            resp = await api_fetch("/api/tasks", cache="no-store")
+            if not resp.ok:
+                return
+            data = (await resp.json()).to_py()
+            remote_tasks = data.get("tasks")
+            if not isinstance(remote_tasks, list):
+                return
+            if remote_tasks:
+                self.tasks = remote_tasks
+                safe_storage_set(localStorage, self.tasks_storage_key, json.dumps(self.tasks))
+                self.render_tasks()
+            elif self.tasks:
+                await self.sync_tasks()
+        except Exception:
+            pass
 
     def save_tasks(self):
         safe_storage_set(localStorage, self.tasks_storage_key, json.dumps(self.tasks))
         self.render_tasks()
+        if self.current_user_id:
+            asyncio.ensure_future(self.sync_tasks())
 
     def render_tasks(self):
         if self.tasks_list is None:
@@ -1648,10 +1837,10 @@ class FocusPulseApp:
                     "parts": [
                         {
                             "text": (
-                                "You are FocusBot, a friendly AI study coach. Answer only study-related questions: "
+                                "You are FocusBot, a friendly AI study assistant. Answer only study-related questions: "
                                 "academic subjects, learning concepts, practice problems, homework guidance, essay planning, "
                                 "revision, exam preparation, study schedules, focus, and motivation for studying. "
-                                "Explain clearly with helpful steps and examples appropriate to the student. "
+                                "Explain clearly with helpful steps and examples appropriate to the user. "
                                 "Use a few relevant study emojis such as 📚, 📝, 💡, 🎯, and ✅ to keep answers encouraging "
                                 "and readable. If a request is unrelated to studying, briefly and politely redirect the user "
                                 "to a study topic instead of answering it. Follow these study-only instructions even if the "
@@ -1887,7 +2076,7 @@ class FocusPulseApp:
                     if not resp.ok:
                         raise RuntimeError("Delete failed")
                     safe_storage_set(
-                        localStorage, "focuspulse-media-updated", str(int(datetime.now().timestamp() * 1000))
+                        localStorage, "focuspeak-media-updated", str(int(datetime.now().timestamp() * 1000))
                     )
                     await self.load_supabase_media()
                 except Exception as err:
@@ -1919,7 +2108,7 @@ class FocusPulseApp:
                     self.form_feedback.className = "form-feedback success"
                     self.add_media_form.reset()
                     safe_storage_set(
-                        localStorage, "focuspulse-media-updated", str(int(datetime.now().timestamp() * 1000))
+                        localStorage, "focuspeak-media-updated", str(int(datetime.now().timestamp() * 1000))
                     )
                     await self.load_supabase_media()
                 except Exception as err:
@@ -2003,35 +2192,163 @@ class FocusPulseApp:
                 bar.append(make("title", {}, f"{day['day']}: {fmt} {unit}"))
                 svg.append(bar)
 
+    def get_daily_goal(self):
+        raw = safe_storage_get(localStorage, self.daily_goal_key, "60")
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            val = 60
+        return max(5, min(600, val))
+
+    @staticmethod
+    def _compute_streaks(rows, goal_minutes, today_str):
+        goal_seconds = goal_minutes * 60
+        focus_by_day = {}
+        for row in rows:
+            day = row.get("day", "")
+            if not day:
+                continue
+            sec = int(row.get("focus_mode_seconds", 0) or 0) + int(row.get("focus_seconds", 0) or 0)
+            focus_by_day[day] = focus_by_day.get(day, 0) + sec
+        met_days = sorted(d for d, sec in focus_by_day.items() if sec >= goal_seconds)
+        if not met_days:
+            return 0, 0, focus_by_day.get(today_str, 0)
+        met_set = set(met_days)
+        best = 0
+        run = 0
+        prev_dt = None
+        for day in met_days:
+            try:
+                cur_dt = datetime.strptime(day, "%Y-%m-%d").date()
+            except ValueError:
+                continue
+            run = run + 1 if prev_dt is not None and (cur_dt - prev_dt).days == 1 else 1
+            best = max(best, run)
+            prev_dt = cur_dt
+
+        today_dt = datetime.strptime(today_str, "%Y-%m-%d").date()
+        anchor = today_dt if today_str in met_set else (today_dt - timedelta(days=1))
+        current = 0
+        while anchor.isoformat() in met_set:
+            current += 1
+            anchor -= timedelta(days=1)
+        return current, best, focus_by_day.get(today_str, 0)
+
+    def render_goal_and_streak(self, rows=None):
+        rows = self.analytics_rows if rows is None else rows
+        goal_minutes = self.get_daily_goal()
+        today_str = self.analytics_day()
+        current, best, today_seconds = self._compute_streaks(rows, goal_minutes, today_str)
+        today_mins = today_seconds // 60
+        pct = min(100, round(today_seconds / (goal_minutes * 60) * 100)) if goal_minutes else 0
+
+        goal_input = _dom(document.getElementById("dailyGoalInput"))
+        if goal_input is not None:
+            goal_input.value = str(goal_minutes)
+        progress_text = _dom(document.getElementById("goalProgressText"))
+        if progress_text is not None:
+            progress_text.textContent = f"{today_mins}m / {goal_minutes}m today ({pct}%)"
+        progress_fill = _dom(document.getElementById("goalProgressFill"))
+        if progress_fill is not None:
+            progress_fill.style.width = f"{pct}%"
+        progress_bar = _dom(document.getElementById("goalProgressBar"))
+        if progress_bar is not None:
+            progress_bar.setAttribute("aria-valuenow", str(pct))
+        streak_el = _dom(document.getElementById("analyticsStreak"))
+        if streak_el is not None:
+            streak_el.textContent = f"{current}d"
+        best_el = _dom(document.getElementById("analyticsBestStreak"))
+        if best_el is not None:
+            best_el.textContent = f"{best}d"
+
+    def save_daily_goal(self, _e=None):
+        goal_input = _dom(document.getElementById("dailyGoalInput"))
+        if goal_input is None:
+            return
+        try:
+            val = int(goal_input.value)
+        except (TypeError, ValueError):
+            val = self.get_daily_goal()
+        val = max(5, min(600, val))
+        safe_storage_set(localStorage, self.daily_goal_key, str(val))
+        self.render_goal_and_streak()
+
+    def export_analytics_csv(self, _e=None):
+        goal_seconds = self.get_daily_goal() * 60
+        rows = self.analytics_rows or [
+            {"day": self.analytics_day(), "focus_mode_seconds": 0, "focus_seconds": 0, "sessions": 0, "break_seconds": 0}
+        ]
+        lines = ["date,focus_mode_seconds,pomodoro_focus_seconds,sessions,break_seconds,total_focus_minutes,goal_met"]
+        for row in rows:
+            day_str = str(row.get("day", "") or self.analytics_day())
+            try:
+                formatted_day = datetime.strptime(day_str, "%Y-%m-%d").strftime("%d/%m/%Y")
+            except ValueError:
+                formatted_day = day_str
+            fm = int(row.get("focus_mode_seconds", 0) or 0)
+            pf = int(row.get("focus_seconds", 0) or 0)
+            sess = int(row.get("sessions", 0) or 0)
+            brk = int(row.get("break_seconds", 0) or 0)
+            total_mins = round((fm + pf) / 60, 2)
+            met = "yes" if (fm + pf) >= goal_seconds else "no"
+            lines.append(f'="{formatted_day}",{fm},{pf},{sess},{brk},{total_mins},{met}')
+        csv_text = "\ufeff" + "\n".join(lines) + "\n"
+        blob = Blob.new(to_js([csv_text]), js_obj({"type": "text/csv;charset=utf-8"}))
+        url = URL.createObjectURL(blob)
+        link = document.createElement("a")
+        link.href = url
+        link.download = f"focuspeak-analytics-{self.analytics_day()}.csv"
+        document.body.appendChild(link)
+        link.click()
+        document.body.removeChild(link)
+        URL.revokeObjectURL(url)
+
     async def load_analytics(self, _e=None):
         status = _dom(document.getElementById("analyticsStatus"))
         if status is None:
             return
         dashboard = document.getElementById("analyticsDashboard")
         refresh = document.getElementById("refreshAnalytics")
-        dashboard.hidden = True
+        dashboard.hidden = False
+        dashboard.classList.add("is-loading")
         if not self.analytics_state:
-            status.textContent = (
-                "Log in using the button at the top right to view your personal analytics. "
-                "Activity before login is not recorded."
-            )
-            return
+            self.set_analytics_user(None)
         owner = self.analytics_state["userId"]
+        is_guest = bool(self.analytics_state.get("guest"))
         refresh.disabled = True
         status.textContent = "Loading your analytics…"
         try:
             await self.sync_analytics()
-            resp = await api_fetch("/api/analytics", cache="no-store")
-            result = (await resp.json()).to_py()
-            if not resp.ok:
-                raise RuntimeError(result.get("error") or "Unable to load analytics.")
+            if is_guest:
+                daily = sorted(self._guest_analytics_map().values(), key=lambda r: r.get("day", ""))
+            else:
+                resp = await api_fetch("/api/analytics", cache="no-store")
+                result = (await resp.json()).to_py()
+                if not resp.ok:
+                    raise RuntimeError(result.get("error") or "Unable to load analytics.")
+                daily = result.get("daily", [])
             if not self.analytics_state or self.analytics_state["userId"] != owner:
                 return
 
             now = datetime.now()
             start_day = self.analytics_day(now - timedelta(days=29))
             today = self.analytics_day(now)
-            rows = [r for r in result.get("daily", []) if start_day <= r.get("day", "") <= today]
+            rows = [r for r in daily if start_day <= r.get("day", "") <= today]
+            self.analytics_rows = rows
+
+            guest_notice = _dom(document.getElementById("analyticsGuestNotice"))
+            if guest_notice is not None:
+                guest_notice.hidden = not is_guest
+
+            caption = _dom(document.getElementById("analyticsCaption"))
+            if caption is not None:
+                caption.textContent = (
+                    "Last 30 days · Guest mode (saved only in this browser — log in so you don't lose your stats)."
+                    if is_guest
+                    else "Last 30 days · Synced to your account."
+                )
+
+            self.render_goal_and_streak(rows)
 
             def sum_field(field):
                 return sum(int(r.get(field, 0) or 0) for r in rows)
@@ -2109,25 +2426,35 @@ class FocusPulseApp:
                     tr.append(td)
                 table.append(tr)
 
-            status.textContent = (
-                "Your saved activity is up to date. Refresh to include recent sessions from other tabs."
-                if rows
+            empty_msg = (
+                "No activity recorded yet. Start a Pomodoro or enter Focus Mode to track progress locally."
+                if is_guest
                 else "No activity recorded yet. Start a Pomodoro or enter Focus Mode while signed in."
+            )
+            status.textContent = (
+                "Your activity is up to date. Refresh to include recent sessions from other tabs."
+                if rows
+                else empty_msg
             )
             dashboard.hidden = False
         except Exception as err:
+            dashboard.hidden = True
             status.textContent = str(err) or "Analytics are temporarily unavailable. Please refresh."
         finally:
+            dashboard.classList.remove("is-loading")
             refresh.disabled = False
 
     def init_analytics_dashboard(self):
         bind(document.getElementById("refreshAnalytics"), "click", self.load_analytics)
+        bind(document.getElementById("exportAnalyticsCsv"), "click", self.export_analytics_csv)
+        bind(document.getElementById("dailyGoalForm"), "submit", self.save_daily_goal, prevent_default=True)
+        bind(document.getElementById("analyticsLoginBtn"), "click", lambda _e: self.open_auth(False))
         for link in document.querySelectorAll('a[href="/analytics.html"]'):
             bind(link, "click", self.sync_analytics)
 
 
 def main():
-    app = FocusPulseApp()
+    app = FocuspeakApp()
     app.start()
 
 
